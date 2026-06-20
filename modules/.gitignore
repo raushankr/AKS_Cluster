@@ -1,0 +1,10 @@
+# Local .terraform directory ko ignore karo
+.terraform/
+
+# Terraform state files ko ignore karo
+*.tfstate
+*.tfstate.*
+
+# Crash logs ko ignore karo
+crash.log
+

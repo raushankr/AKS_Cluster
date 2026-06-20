@@ -1,0 +1,122 @@
+name: "Terraform CI/CD Pipeline"
+
+on:
+  push:
+    branches:
+      - "main"
+  pull_request:
+    branches:
+      - "main"
+
+# Special permissions required for OIDC Azure Login and PR commenting
+permissions:
+  id-token: write      # Required for requesting JWT to login to Azure via OIDC
+  contents: read       # Required to checkout repository code
+  pull-requests: write # Required to post plan output as comments on PRs
+
+env:
+  # Azure Authentication Environment Variables used by Terraform AzureRM provider
+  ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  ARM_USE_OIDC: "true" # Set to "true" to use OIDC (Federated Credentials). Set to "false" if using Client Secret.
+  ARM_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }} # Fallback if not using OIDC
+
+  # Azure Backend Configurations
+  BACKEND_RG: ${{ secrets.AZURE_BACKEND_RG }}
+  BACKEND_STORAGE_ACCOUNT: ${{ secrets.AZURE_BACKEND_STORAGE_ACCOUNT }}
+  BACKEND_CONTAINER: ${{ secrets.AZURE_BACKEND_CONTAINER }}
+  BACKEND_KEY: "terraform.tfstate"
+
+jobs:
+  terraform-pipeline:
+    name: "Terraform Validate, Plan & Apply"
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Checkout codebase
+      - name: "Checkout Code"
+        uses: actions/checkout@v4
+
+      # 2. Setup Terraform CLI
+      - name: "Setup Terraform"
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.8.0" # Lock to a stable modern version
+
+      # 3. Check code formatting
+      - name: "Terraform Format Check"
+        id: fmt
+        run: terraform fmt -check -recursive
+        continue-on-error: false
+
+      # 4. Initialize Terraform Backend dynamically
+      - name: "Terraform Init"
+        id: init
+        run: |
+          terraform init \
+            -backend-config="resource_group_name=${BACKEND_RG}" \
+            -backend-config="storage_account_name=${BACKEND_STORAGE_ACCOUNT}" \
+            -backend-config="container_name=${BACKEND_CONTAINER}" \
+            -backend-config="key=${BACKEND_KEY}"
+
+      # 5. Validate the Terraform code logic
+      - name: "Terraform Validate"
+        id: validate
+        run: terraform validate -no-color
+
+      # 6. Generate the execution plan
+      - name: "Terraform Plan"
+        id: plan
+        run: terraform plan -no-color -out=tfplan
+        continue-on-error: false
+
+      # 7. Post Plan details back to the Pull Request for peer review (PR triggers only)
+      - name: "Publish Plan to Pull Request"
+        uses: actions/github-script@v7
+        if: github.event_name == 'pull_request'
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const { execSync } = require('child_process');
+            
+            // Format plan output to text
+            let planOutput = "";
+            try {
+              planOutput = execSync('terraform show -no-color tfplan').toString();
+            } catch (err) {
+              planOutput = "Error parsing tfplan. Please check runner logs.";
+            }
+            
+            // Truncate if too long for GitHub comments limit (65536 chars)
+            const maxLength = 60000;
+            const truncated = planOutput.length > maxLength;
+            const bodyContent = truncated ? planOutput.substring(0, maxLength) + "\n\n...[Truncated due to size limitation]..." : planOutput;
+
+            const output = `#### Terraform Format and Style 🖌\`${{ steps.fmt.outcome }}\`
+            #### Terraform Initialization ⚙️\`${{ steps.init.outcome }}\`
+            #### Terraform Validation 🤖\`${{ steps.validate.outcome }}\`
+            #### Terraform Plan 📖\`${{ steps.plan.outcome }}\`
+
+            <details><summary>Show Execution Plan Details</summary>
+
+            \`\`\`hcl
+            ${bodyContent}
+            \`\`\`
+
+            </details>
+
+            *Pushed by: @${{ github.actor }}, Action: \`${{ github.event_name }}\`*`;
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: output
+            })
+
+      # 8. Apply changes (Pushes/Merges to 'main' branch only)
+      - name: "Terraform Apply"
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: terraform apply -auto-approve tfplan
